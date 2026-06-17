@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Xitter ATLAS</title>
+  <link rel="icon" type="image/png" href="/logo.png" />
+
+  <!-- 폰트: Pretendard(한글/본문) · Bricolage Grotesque(디스플레이) · JetBrains Mono(데이터) -->
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/static/pretendard.min.css" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,500;12..96,700;12..96,800&family=JetBrains+Mono:wght@400;500;700&display=swap" rel="stylesheet" />
+
+  <!-- Cytoscape + fcose 레이아웃 -->
+  <script src="https://cdn.jsdelivr.net/npm/cytoscape@3.30.2/dist/cytoscape.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/layout-base@2.0.1/layout-base.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/cose-base@2.2.0/cose-base.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/cytoscape-fcose@2.2.0/cytoscape-fcose.js"></script>
+  <!-- dagre: 플로우차트(방향성 계층) 레이아웃 -->
+  <script src="https://cdn.jsdelivr.net/npm/dagre@0.8.5/dist/dagre.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/cytoscape-dagre@2.5.0/cytoscape-dagre.js"></script>
+
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- ===================== 상단 바 ===================== -->
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Xitter ATLAS">
+      <img src="/logo.png" alt="Xitter ATLAS" class="brand-logo" />
+      <span class="brand-sub">Xitter ATLAS CONNECTION MAP</span>
+    </a>
+
+    <div class="topbar-right">
+      <div class="metric">
+        <span class="metric-num mono" id="m-nodes">0</span>
+        <span class="metric-lbl">NODES</span>
+      </div>
+      <div class="metric-divider"></div>
+      <div class="metric">
+        <span class="metric-num mono" id="m-edges">0</span>
+        <span class="metric-lbl">EDGES</span>
+      </div>
+      <div class="auth-pill" id="auth-pill" title="로그인 계정 상태">
+        <span id="auth-text">상태 확인 중…</span>
+      </div>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- ===================== 컨트롤 패널 ===================== -->
+    <aside class="panel controls">
+      <section class="field">
+        <div class="field-head"><span class="idx mono">01</span><h2>시드 계정</h2></div>
+        <p class="hint">분석을 시작할 사용자 핸들. 여러 개 추가할 수 있습니다.</p>
+        <div class="chips" id="chips"></div>
+        <input type="text" id="seed-input" class="text-input" placeholder="@핸들 입력 후 Enter" autocomplete="off" spellcheck="false" />
+      </section>
+
+      <section class="field">
+        <div class="field-head"><span class="idx mono">02</span><h2>탐색 깊이</h2></div>
+        <p class="hint">시드에서 몇 단계까지 확장할지 (단일 계정은 1 권장).</p>
+        <div class="stepper">
+          <button type="button" class="step-btn" data-step="-1" aria-label="감소">–</button>
+          <span class="step-val mono" id="depth-val">1</span>
+          <button type="button" class="step-btn" data-step="1" aria-label="증가">+</button>
+        </div>
+      </section>
+
+      <section class="field">
+        <div class="field-head"><span class="idx mono">03</span><h2>관계 방향</h2></div>
+        <div class="segment" id="direction">
+          <button type="button" data-val="followers">팔로워</button>
+          <button type="button" data-val="following">팔로잉</button>
+          <button type="button" data-val="both" class="active">양방향</button>
+        </div>
+      </section>
+
+      <section class="field">
+        <div class="field-head"><span class="idx mono">04</span><h2>수집 한도</h2></div>
+        <div class="limit-row">
+          <label>노드당 최대 <span class="hint-inline">관계 수</span>
+            <input type="number" id="per-node" class="text-input num" value="50" min="1" max="200" />
+          </label>
+          <label>전체 노드 <span class="hint-inline">상한</span>
+            <input type="number" id="max-nodes" class="text-input num" value="600" min="1" max="5000" />
+          </label>
+        </div>
+      </section>
+
+      <div class="actions">
+        <button type="button" id="btn-start" class="btn btn-primary">분석 시작</button>
+        <button type="button" id="btn-stop" class="btn btn-ghost" disabled>중단</button>
+      </div>
+
+      <section class="progress" id="progress" hidden>
+        <div class="progress-head">
+          <span class="status-led" id="status-led"></span>
+          <span id="status-text" class="status-text">대기 중</span>
+          <span class="status-count mono" id="status-count"></span>
+        </div>
+        <div class="progress-bar"><div class="progress-fill" id="progress-fill"></div></div>
+        <details class="log-wrap">
+          <summary>활동 로그</summary>
+          <div class="log mono" id="log"></div>
+        </details>
+      </section>
+    </aside>
+
+    <!-- ===================== 그래프 스테이지 ===================== -->
+    <section class="stage">
+      <div id="cy"></div>
+
+      <!-- 뷰 전환 -->
+      <div class="view-switch" id="view-switch">
+        <button type="button" data-view="map" class="active">맵</button>
+        <button type="button" data-view="tree">트리</button>
+        <button type="button" data-view="flow">플로우</button>
+        <button type="button" data-view="list">리스트</button>
+      </div>
+
+      <div class="stage-toolbar">
+        <input type="text" id="search" class="search" placeholder="핸들 검색" autocomplete="off" />
+        <button type="button" class="tool toggle" id="t-community" title="커뮤니티(클러스터)별 색상">커뮤니티</button>
+        <button type="button" class="tool toggle" id="t-mutual" title="상호 팔로우(맞팔)만 강조">상호</button>
+        <button type="button" class="tool" id="t-fit" title="화면 맞춤">맞춤</button>
+        <button type="button" class="tool" id="t-relayout" title="레이아웃 재배치">재배치</button>
+        <button type="button" class="tool" id="t-png" title="PNG 저장">PNG</button>
+        <button type="button" class="tool" id="t-json" title="JSON 저장">JSON</button>
+      </div>
+
+      <div class="legend" id="legend">
+        <div class="legend-row"><span class="lg-dot seed"></span>시드 계정</div>
+        <div class="legend-row"><span class="lg-dot d1"></span>1단계 연결</div>
+        <div class="legend-row"><span class="lg-dot d2"></span>2단계+ 연결</div>
+        <div class="legend-row"><span class="lg-line"></span>팔로우 방향</div>
+        <div class="legend-row mutual-row"><span class="lg-line mutual"></span>상호 팔로우</div>
+        <div class="legend-note">점 크기 = 그래프 내 연결 수</div>
+        <div class="legend-comm" id="legend-comm" hidden></div>
+      </div>
+
+      <!-- 리스트 뷰 (인사이트 + 커뮤니티 간 연결 + 계정 중심성) -->
+      <div class="listview" id="listview" hidden>
+        <div class="insights" id="insights"></div>
+
+        <section class="list-section">
+          <h3 class="ls-title">커뮤니티 간 연결 순위 <span class="ls-sub">어떤 그룹끼리 얼마나 엮여 있는지</span></h3>
+          <div id="comm-section"></div>
+        </section>
+
+        <section class="list-section">
+          <h3 class="ls-title">계정 중심성 순위 <span class="ls-sub">개별 계정의 연결·맞팔</span></h3>
+          <div class="table-wrap">
+            <table class="rank-table" id="rank-table">
+              <thead>
+                <tr>
+                  <th class="col-rank" data-key="rank">#</th>
+                  <th class="col-acct" data-key="name">계정</th>
+                  <th class="num" data-key="followers">팔로워</th>
+                  <th class="num sortable" data-key="degree">맵 연결</th>
+                  <th class="num sortable" data-key="indeg">받음</th>
+                  <th class="num sortable" data-key="outdeg">보냄</th>
+                  <th class="num sortable" data-key="mutual">맞팔</th>
+                  <th class="col-comm" data-key="community">그룹</th>
+                </tr>
+              </thead>
+              <tbody id="rank-body"></tbody>
+            </table>
+          </div>
+        </section>
+      </div>
+
+      <div class="empty-state" id="empty">
+        <span class="empty-dot"></span>
+        <h3 class="display">CONNECTION MAP</h3>
+        <p>왼쪽에서 시드 계정을 추가하고<br /><b>분석 시작</b>을 누르면 관계망이 그려집니다.</p>
+      </div>
+    </section>
+
+    <!-- ===================== 인스펙터 ===================== -->
+    <aside class="panel inspector" id="inspector" hidden>
+      <button class="inspector-close" id="insp-close" aria-label="닫기">✕</button>
+      <div class="insp-head">
+        <div class="insp-avatar" id="insp-avatar"></div>
+        <div class="insp-id">
+          <h3 id="insp-name">—</h3>
+          <a id="insp-handle" class="insp-handle mono" target="_blank" rel="noreferrer">@—</a>
+        </div>
+      </div>
+      <p class="insp-bio" id="insp-bio"></p>
+      <div class="insp-stats">
+        <div class="insp-stat"><span class="mono num" id="insp-followers">0</span><span>팔로워</span></div>
+        <div class="insp-stat"><span class="mono num" id="insp-following">0</span><span>팔로잉</span></div>
+        <div class="insp-stat"><span class="mono num" id="insp-degree">0</span><span>맵 연결</span></div>
+      </div>
+      <div class="insp-meta mono" id="insp-meta"></div>
+      <div class="insp-actions">
+        <a class="btn btn-ghost sm" id="insp-open" target="_blank" rel="noreferrer">프로필 열기 ↗</a>
+        <button type="button" class="btn btn-primary sm" id="insp-expand">이 노드 확장</button>
+      </div>
+    </aside>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
