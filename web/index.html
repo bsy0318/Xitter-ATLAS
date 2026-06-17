@@ -68,24 +68,30 @@
       </section>
 
       <section class="field">
-        <div class="field-head"><span class="idx mono">03</span><h2>관계 방향</h2></div>
-        <div class="segment" id="direction">
-          <button type="button" data-val="followers">팔로워</button>
-          <button type="button" data-val="following">팔로잉</button>
-          <button type="button" data-val="both" class="active">양방향</button>
+        <div class="field-head"><span class="idx mono">03</span><h2>수집 소스</h2></div>
+        <p class="hint">팔로우 관계와 멘션(상호작용)을 함께 분석할 수 있습니다.</p>
+        <div class="checklist" id="sources">
+          <button type="button" class="check active" data-val="followers">팔로워</button>
+          <button type="button" class="check active" data-val="following">팔로잉</button>
+          <button type="button" class="check" data-val="mentions_out">멘션 · 작성</button>
+          <button type="button" class="check" data-val="mentions_in">멘션 · 피언급</button>
         </div>
       </section>
 
       <section class="field">
         <div class="field-head"><span class="idx mono">04</span><h2>수집 한도</h2></div>
-        <div class="limit-row">
-          <label>노드당 최대 <span class="hint-inline">관계 수</span>
+        <div class="limit-grid">
+          <label>노드당 관계
             <input type="number" id="per-node" class="text-input num" value="50" min="1" max="200" />
           </label>
-          <label>전체 노드 <span class="hint-inline">상한</span>
+          <label>트윗 스캔
+            <input type="number" id="tweets-limit" class="text-input num" value="20" min="1" max="100" />
+          </label>
+          <label>전체 노드
             <input type="number" id="max-nodes" class="text-input num" value="600" min="1" max="5000" />
           </label>
         </div>
+        <p class="hint" style="margin:10px 0 0">‘트윗 스캔’은 멘션 추출 시 노드당 살펴볼 트윗·검색 수입니다.</p>
       </section>
 
       <div class="actions">
@@ -122,20 +128,24 @@
       <div class="stage-toolbar">
         <input type="text" id="search" class="search" placeholder="핸들 검색" autocomplete="off" />
         <button type="button" class="tool toggle" id="t-community" title="커뮤니티(클러스터)별 색상">커뮤니티</button>
-        <button type="button" class="tool toggle" id="t-mutual" title="상호 팔로우(맞팔)만 강조">상호</button>
+        <button type="button" class="tool toggle" id="t-mutual" title="상호 관계(맞팔/맞멘션)만 강조">상호</button>
+        <button type="button" class="tool toggle active" id="t-follow" title="팔로우 엣지 표시/숨김">팔로우</button>
+        <button type="button" class="tool toggle active" id="t-mention" title="멘션 엣지 표시/숨김">멘션</button>
         <button type="button" class="tool" id="t-fit" title="화면 맞춤">맞춤</button>
         <button type="button" class="tool" id="t-relayout" title="레이아웃 재배치">재배치</button>
         <button type="button" class="tool" id="t-png" title="PNG 저장">PNG</button>
         <button type="button" class="tool" id="t-json" title="JSON 저장">JSON</button>
+        <button type="button" class="tool" id="t-csv" title="CSV(Gephi용) 저장">CSV</button>
       </div>
 
       <div class="legend" id="legend">
         <div class="legend-row"><span class="lg-dot seed"></span>시드 계정</div>
         <div class="legend-row"><span class="lg-dot d1"></span>1단계 연결</div>
         <div class="legend-row"><span class="lg-dot d2"></span>2단계+ 연결</div>
-        <div class="legend-row"><span class="lg-line"></span>팔로우 방향</div>
-        <div class="legend-row mutual-row"><span class="lg-line mutual"></span>상호 팔로우</div>
-        <div class="legend-note">점 크기 = 그래프 내 연결 수</div>
+        <div class="legend-row"><span class="lg-line"></span>팔로우</div>
+        <div class="legend-row"><span class="lg-line mention"></span>멘션(언급)</div>
+        <div class="legend-row mutual-row"><span class="lg-line mutual"></span>상호 관계</div>
+        <div class="legend-note">점 크기 = 연결 수 · 멘션 굵기 = 언급 횟수</div>
         <div class="legend-comm" id="legend-comm" hidden></div>
       </div>
 
@@ -158,8 +168,8 @@
                   <th class="col-acct" data-key="name">계정</th>
                   <th class="num" data-key="followers">팔로워</th>
                   <th class="num sortable" data-key="degree">맵 연결</th>
-                  <th class="num sortable" data-key="indeg">받음</th>
-                  <th class="num sortable" data-key="outdeg">보냄</th>
+                  <th class="num sortable" data-key="mention">멘션</th>
+                  <th class="num sortable" data-key="betw">매개</th>
                   <th class="num sortable" data-key="mutual">맞팔</th>
                   <th class="col-comm" data-key="community">그룹</th>
                 </tr>
@@ -192,6 +202,11 @@
         <div class="insp-stat"><span class="mono num" id="insp-followers">0</span><span>팔로워</span></div>
         <div class="insp-stat"><span class="mono num" id="insp-following">0</span><span>팔로잉</span></div>
         <div class="insp-stat"><span class="mono num" id="insp-degree">0</span><span>맵 연결</span></div>
+      </div>
+      <div class="insp-stats insp-inter">
+        <div class="insp-stat"><span class="mono num" id="insp-mout">0</span><span>멘션 보냄</span></div>
+        <div class="insp-stat"><span class="mono num" id="insp-min">0</span><span>멘션 받음</span></div>
+        <div class="insp-stat"><span class="mono num" id="insp-age">—</span><span>계정 나이</span></div>
       </div>
       <div class="insp-meta mono" id="insp-meta"></div>
       <div class="insp-actions">

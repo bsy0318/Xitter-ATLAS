@@ -1,7 +1,7 @@
 """SQLite 기반 그래프 캐시.
 
-같은 노드를 반복 크롤하지 않도록 사용자/엣지/조회이력을 저장합니다.
-단일 계정 환경에서 레이트리밋 부담을 크게 줄여줍니다.
+사용자/관계(팔로우·멘션)/조회이력을 저장해 재크롤 시 레이트리밋을 줄입니다.
+관계는 rel(follow|mention) 과 weight(언급 횟수 등)를 가집니다.
 """
 from __future__ import annotations
 
@@ -11,6 +11,14 @@ import threading
 import time
 from pathlib import Path
 from typing import Optional
+
+# 소스 -> (관계종류, 방향)  방향 'in' = neighbor->uid, 'out' = uid->neighbor
+SOURCE_SPEC = {
+    "followers": ("follow", "in"),
+    "following": ("follow", "out"),
+    "mentions_out": ("mention", "out"),
+    "mentions_in": ("mention", "in"),
+}
 
 
 class GraphStore:
@@ -22,28 +30,35 @@ class GraphStore:
 
     def _init_schema(self) -> None:
         with self._lock:
-            self._conn.executescript(
+            cur = self._conn.cursor()
+            # 구 스키마(관계 타입 없음) 감지 시 재생성 (캐시는 소모성이므로 안전)
+            cols = [r["name"] for r in cur.execute("PRAGMA table_info(edges)").fetchall()]
+            if cols and "rel" not in cols:
+                cur.executescript("DROP TABLE IF EXISTS edges; DROP TABLE IF EXISTS fetched;")
+            cur.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS users (
-                    id        TEXT PRIMARY KEY,
-                    username  TEXT,
-                    data      TEXT NOT NULL,
-                    updated   REAL NOT NULL
+                    id       TEXT PRIMARY KEY,
+                    username TEXT,
+                    data     TEXT NOT NULL,
+                    updated  REAL NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS edges (
                     source TEXT NOT NULL,
                     target TEXT NOT NULL,
-                    PRIMARY KEY (source, target)
+                    rel    TEXT NOT NULL DEFAULT 'follow',
+                    weight INTEGER NOT NULL DEFAULT 1,
+                    PRIMARY KEY (source, target, rel)
                 );
                 CREATE TABLE IF NOT EXISTS fetched (
-                    user_id   TEXT NOT NULL,
-                    direction TEXT NOT NULL,
-                    limit_n   INTEGER NOT NULL,
-                    ts        REAL NOT NULL,
-                    PRIMARY KEY (user_id, direction)
+                    user_id     TEXT NOT NULL,
+                    source_type TEXT NOT NULL,
+                    limit_n     INTEGER NOT NULL,
+                    ts          REAL NOT NULL,
+                    PRIMARY KEY (user_id, source_type)
                 );
-                CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source);
-                CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target);
+                CREATE INDEX IF NOT EXISTS idx_edges_source ON edges(source, rel);
+                CREATE INDEX IF NOT EXISTS idx_edges_target ON edges(target, rel);
                 """
             )
             self._conn.commit()
@@ -59,59 +74,60 @@ class GraphStore:
             )
             self._conn.commit()
 
-    def add_edge(self, source: str, target: str) -> None:
+    def add_rel(self, source: str, target: str, rel: str, weight: int = 1) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT OR IGNORE INTO edges(source, target) VALUES(?, ?)", (source, target)
+                "INSERT INTO edges(source, target, rel, weight) VALUES(?,?,?,?) "
+                "ON CONFLICT(source, target, rel) DO UPDATE SET weight=excluded.weight",
+                (source, target, rel, weight),
             )
             self._conn.commit()
 
-    def mark_fetched(self, user_id: str, direction: str, limit_n: int) -> None:
+    def mark_fetched(self, user_id: str, source_type: str, limit_n: int) -> None:
         with self._lock:
             self._conn.execute(
-                "INSERT INTO fetched(user_id, direction, limit_n, ts) VALUES(?,?,?,?) "
-                "ON CONFLICT(user_id, direction) DO UPDATE SET limit_n=excluded.limit_n, ts=excluded.ts",
-                (user_id, direction, limit_n, time.time()),
+                "INSERT INTO fetched(user_id, source_type, limit_n, ts) VALUES(?,?,?,?) "
+                "ON CONFLICT(user_id, source_type) DO UPDATE SET limit_n=excluded.limit_n, ts=excluded.ts",
+                (user_id, source_type, limit_n, time.time()),
             )
             self._conn.commit()
 
     # --- 읽기 -----------------------------------------------------------------
-    def is_fetched(self, user_id: str, direction: str, limit_n: int) -> bool:
-        """이전에 같은 방향으로 limit_n 이상 가져온 적이 있으면 True."""
+    def is_fetched(self, user_id: str, source_type: str, limit_n: int) -> bool:
         with self._lock:
             row = self._conn.execute(
-                "SELECT limit_n FROM fetched WHERE user_id=? AND direction=?",
-                (user_id, direction),
+                "SELECT limit_n FROM fetched WHERE user_id=? AND source_type=?",
+                (user_id, source_type),
             ).fetchone()
         return bool(row) and row["limit_n"] >= limit_n
 
     def get_user(self, user_id: str) -> Optional[dict]:
         with self._lock:
-            row = self._conn.execute(
-                "SELECT data FROM users WHERE id=?", (user_id,)
-            ).fetchone()
+            row = self._conn.execute("SELECT data FROM users WHERE id=?", (user_id,)).fetchone()
         return json.loads(row["data"]) if row else None
 
-    def get_cached_neighbors(self, user_id: str, direction: str) -> list[dict]:
-        """캐시된 이웃 사용자 목록 반환.
-
-        followers: target=user_id 인 엣지의 source 들 (= user_id 를 팔로우하는 사람)
-        following: source=user_id 인 엣지의 target 들 (= user_id 가 팔로우하는 사람)
-        """
+    def get_cached_rel(self, user_id: str, source_type: str) -> list[dict]:
+        """캐시된 이웃 목록 반환. 각 항목은 사용자 노드 dict + '_weight'."""
+        rel, direction = SOURCE_SPEC[source_type]
         with self._lock:
-            if direction == "followers":
+            if direction == "in":  # neighbor -> uid : edges where target=uid
                 rows = self._conn.execute(
-                    "SELECT u.data FROM edges e JOIN users u ON u.id = e.source "
-                    "WHERE e.target=?",
-                    (user_id,),
+                    "SELECT u.data AS data, e.weight AS w FROM edges e JOIN users u ON u.id=e.source "
+                    "WHERE e.target=? AND e.rel=?",
+                    (user_id, rel),
                 ).fetchall()
-            else:  # following
+            else:  # uid -> neighbor : edges where source=uid
                 rows = self._conn.execute(
-                    "SELECT u.data FROM edges e JOIN users u ON u.id = e.target "
-                    "WHERE e.source=?",
-                    (user_id,),
+                    "SELECT u.data AS data, e.weight AS w FROM edges e JOIN users u ON u.id=e.target "
+                    "WHERE e.source=? AND e.rel=?",
+                    (user_id, rel),
                 ).fetchall()
-        return [json.loads(r["data"]) for r in rows]
+        out = []
+        for r in rows:
+            node = json.loads(r["data"])
+            node["_weight"] = r["w"]
+            out.append(node)
+        return out
 
     def close(self) -> None:
         with self._lock:

@@ -174,9 +174,23 @@ body {
 .segment button:hover { background: var(--surface-2); }
 .segment button.active { background: var(--ink); color: #fff; }
 
+/* 수집 소스 체크리스트 */
+.checklist { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.check {
+  padding: 10px 8px; border: 1px solid var(--line); border-radius: var(--r-sm);
+  background: var(--surface); font-family: var(--font-body); font-size: 12.5px;
+  color: var(--ink-2); cursor: pointer; transition: all .14s; position: relative;
+}
+.check:hover { border-color: var(--ink-3); }
+.check.active { background: var(--ink); color: #fff; border-color: var(--ink); }
+.check[data-val="mentions_out"].active, .check[data-val="mentions_in"].active { background: #E07B39; border-color: #E07B39; }
+
 /* 한도 입력 */
 .limit-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .limit-row label { display: flex; flex-direction: column; gap: 7px; font-size: 12px; color: var(--ink-2); }
+.limit-grid { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 9px; }
+.limit-grid label { display: flex; flex-direction: column; gap: 6px; font-size: 11.5px; color: var(--ink-2); }
+.limit-grid .text-input { padding: 9px 8px; }
 
 /* 액션 버튼 */
 .actions { display: flex; gap: 10px; margin: 28px 0 6px; }
@@ -339,6 +353,9 @@ body {
 
 .lg-line.mutual { border-top: 2px solid var(--ink); }
 .lg-line.mutual::after { display: none; }
+.lg-line.mention { border-top: 2px solid #E07B39; }
+.lg-line.mention::after { content: "▸"; color: #E07B39; }
+.insp-inter { margin-top: 8px; }
 .legend-comm { margin-top: 9px; padding-top: 9px; border-top: 1px solid var(--line); display: grid; gap: 7px; max-width: 240px; }
 .legend-comm[hidden] { display: none; }
 .legend-comm .lc-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--ink-2); }
@@ -381,6 +398,7 @@ body {
 .r-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .r-handle { font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); }
 .r-seed { display: inline-block; margin-left: 6px; font-size: 9px; font-weight: 700; color: #fff; background: var(--dot); padding: 2px 5px; border-radius: 100px; vertical-align: middle; }
+.r-part { display: inline-block; margin-left: 6px; font-size: 9px; font-weight: 700; color: var(--ink-2); background: var(--line); padding: 2px 5px; border-radius: 100px; vertical-align: middle; }
 .r-comm { display: inline-flex; align-items: center; gap: 7px; }
 .list-empty { padding: 60px 0; text-align: center; color: var(--ink-3); }
 

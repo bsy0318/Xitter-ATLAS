@@ -46,7 +46,16 @@ async def lifespan(app: FastAPI):
     store.close()
 
 
-app = FastAPI(title="X Social Graph Analyzer", lifespan=lifespan)
+app = FastAPI(title="Xitter ATLAS", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def no_cache(request, call_next):
+    """프론트 자산은 항상 최신을 받도록 캐시를 비활성화 (개발 중 자산 불일치 방지)."""
+    resp = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return resp
 
 
 def manager() -> JobManager:

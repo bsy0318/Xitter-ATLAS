@@ -36,7 +36,6 @@ const C = {
 // ----- 상태 ------------------------------------------------------------------
 const state = {
   seeds: [],
-  direction: "both",
   depth: 1,
   jobId: null,
   poll: null,
@@ -45,11 +44,17 @@ const state = {
   firstLayout: true,
   addedSinceLayout: 0,
   view: "map",            // map | tree | flow | list
+  sources: ["followers", "following"],
   communityMode: false,
   mutualMode: false,
+  showFollow: true,
+  showMention: true,
+  betweennessVersion: -1,
   analytics: { communities: 0, mutualPairs: 0 },
   sort: { key: "degree", dir: -1 },
 };
+
+const MENTION_COLOR = "#E07B39";
 
 // ----- Cytoscape 초기화 ------------------------------------------------------
 const cy = cytoscape({
@@ -78,18 +83,26 @@ const cy = cytoscape({
       },
     },
     { selector: "node[depth >= 2]", style: { "background-color": C.ink3 } },
-    { selector: "node[seed = 1]", style: { "background-color": C.dot } },
-    // 커뮤니티 모드: 프로필 사진 + 그룹 색 테두리 (아바타 없으면 그룹 색으로 채움)
+    // 정보 부족(멘션 참조로만 등장) 노드는 옅게
+    { selector: "node[partial = 1]", style: { "background-opacity": 0.5 } },
+    { selector: "node[seed = 1]", style: { "background-color": C.dot, "background-opacity": 1 } },
+    // 커뮤니티 모드: 그룹 색 채움 + 색 테두리 (기본)
     {
       selector: "node.commMode",
       style: {
-        "background-image": "data(avatar)",
-        "background-fit": "cover",
         "background-color": "data(commColor)",
-        "background-image-crossorigin": "anonymous",
         "border-width": 4,
         "border-color": "data(commColor)",
         "border-opacity": 1,
+      },
+    },
+    // 아바타가 있는 노드만 프로필 사진으로 채움 (빈 background-image 방지 — 파서 크래시 회피)
+    {
+      selector: "node.commMode[hasAvatar = 1]",
+      style: {
+        "background-image": "data(avatar)",
+        "background-fit": "cover",
+        "background-image-crossorigin": "anonymous",
       },
     },
     { selector: "node.commMode[seed = 1]", style: { "border-width": 5, "border-color": C.dot } },
@@ -107,8 +120,11 @@ const cy = cytoscape({
         "transition-duration": "0.25s",
       },
     },
-    // 상호 팔로우(맞팔) 엣지
+    // 상호 관계 엣지 (팔로우)
     { selector: "edge.mutual", style: { "line-color": C.ink, "target-arrow-color": C.ink, width: 1.8, opacity: 0.9 } },
+    // 멘션 엣지 (가중치 = 굵기) — 팔로우보다 우선 적용
+    { selector: 'edge[type = "mention"]', style: { "line-color": MENTION_COLOR, "target-arrow-color": MENTION_COLOR, width: "data(w)", opacity: 0.75, "arrow-scale": 0.7 } },
+    { selector: 'edge[type = "mention"].mutual', style: { "line-color": "#C75E1E", "target-arrow-color": "#C75E1E", opacity: 0.95 } },
     // 시드/선택/하이라이트 라벨 표시
     { selector: "node[seed = 1], node.hl, node:selected", style: { "text-opacity": 1 } },
     // 강조
@@ -138,9 +154,11 @@ function nodeData(n) {
     handle: "@" + (n.username || n.id),
     name: n.name || n.username || n.id,
     avatar: n.avatar || "",
+    hasAvatar: n.avatar ? 1 : 0,
     degree: n.degree || 0,
     depth: n.depth || 0,
     seed: n.seed ? 1 : 0,
+    partial: n.partial ? 1 : 0,
     size: 16,
     raw: n,
   };
@@ -156,11 +174,16 @@ function syncGraph(data) {
       else { const d = nodeData(n); d.size = el.data("size"); el.data(d); }
     });
     data.edges.forEach((e) => {
-      const id = `e_${e.source}_${e.target}`;
-      if (cy.getElementById(id).empty() &&
-          !cy.getElementById(e.source).empty() &&
-          !cy.getElementById(e.target).empty()) {
-        cy.add({ group: "edges", data: { id, source: e.source, target: e.target } });
+      const type = e.type || "follow";
+      const id = `e_${e.source}_${e.target}_${type}`;
+      const w = type === "mention" ? Math.min(5, 1.2 + (e.weight || 1) * 0.6) : 1;
+      const el = cy.getElementById(id);
+      if (el.empty()) {
+        if (!cy.getElementById(e.source).empty() && !cy.getElementById(e.target).empty()) {
+          cy.add({ group: "edges", data: { id, source: e.source, target: e.target, type, weight: e.weight || 1, w } });
+        }
+      } else if (el.data("weight") !== (e.weight || 1)) {
+        el.data("weight", e.weight || 1); el.data("w", w);
       }
     });
     const maxDeg = cy.nodes().reduce((m, x) => Math.max(m, x.data("degree") || 0), 1);
@@ -208,25 +231,33 @@ function recomputeAnalytics() {
   const edges = cy.edges();
   if (nodes.length === 0) { state.analytics = { communities: 0, mutualPairs: 0 }; return; }
 
-  // 1) 방향 차수 (in = 맵 내 팔로워, out = 맵 내 팔로잉)
-  const indeg = {}, outdeg = {};
-  nodes.forEach((n) => { indeg[n.id()] = 0; outdeg[n.id()] = 0; });
+  // 1) 방향 차수 + 멘션 가중치 (mout=보낸 멘션, min=받은 멘션)
+  const indeg = {}, outdeg = {}, mOut = {}, mIn = {};
+  nodes.forEach((n) => { const id = n.id(); indeg[id] = 0; outdeg[id] = 0; mOut[id] = 0; mIn[id] = 0; });
   const eset = new Set();
   edges.forEach((e) => {
     const s = e.data("source"), t = e.data("target");
     outdeg[s]++; indeg[t]++; eset.add(s + ">" + t);
+    if (e.data("type") === "mention") {
+      const w = e.data("weight") || 1;
+      mOut[s] += w; mIn[t] += w;
+    }
   });
 
-  // 2) 상호 팔로우(맞팔) 판정
-  let mutualPairs = 0;
+  // 2) 상호 관계(맞팔/맞멘션) 판정 — 쌍 중복 제거
   const mutualCount = {};
   nodes.forEach((n) => (mutualCount[n.id()] = 0));
+  const mutualPairSet = new Set();
   edges.forEach((e) => {
     const s = e.data("source"), t = e.data("target");
     const mutual = eset.has(t + ">" + s);
     e.toggleClass("mutual", mutual);
-    if (mutual) { mutualCount[s]++; if (s < t) mutualPairs++; }
+    if (mutual) {
+      mutualCount[s]++;
+      mutualPairSet.add(s < t ? s + "|" + t : t + "|" + s);
+    }
   });
+  const mutualPairs = mutualPairSet.size;
 
   // 3) 커뮤니티 탐지 (라벨 전파)
   const { comm, count } = labelPropagation(nodes, edges);
@@ -236,6 +267,9 @@ function recomputeAnalytics() {
       const id = n.id();
       n.data("indeg", indeg[id]);
       n.data("outdeg", outdeg[id]);
+      n.data("mout", mOut[id]);
+      n.data("min", mIn[id]);
+      n.data("mention", mOut[id] + mIn[id]);
       n.data("mutual", mutualCount[id]);
       n.data("community", comm[id]);
       n.data("commColor", COMM_PALETTE[comm[id] % COMM_PALETTE.length]);
@@ -286,9 +320,50 @@ function recomputeAnalytics() {
 
   state.analytics = { communities: count, mutualPairs, reps, pairs, summary, crossTotal };
   if (state.communityMode) cy.nodes().addClass("commMode");
-  if (state.mutualMode) applyMutualMode(true);
+  applyFilters();
   updateLegendCommunities();
   if (state.view === "list") renderList();
+}
+
+// 매개 중심성 (Brandes, 무방향) — 브릿지/연결자 탐지. 비용이 커서 별도 호출.
+function computeBetweenness() {
+  const nodes = cy.nodes();
+  const N = nodes.length;
+  if (N === 0 || N > 1200) { nodes.forEach((n) => n.data("betw", 0)); state.betweennessVersion = state.lastVersion; return; }
+  const ids = nodes.map((n) => n.id());
+  const adj = {};
+  ids.forEach((id) => (adj[id] = []));
+  cy.edges().forEach((e) => {
+    const s = e.data("source"), t = e.data("target");
+    if (adj[s] && adj[t]) { adj[s].push(t); adj[t].push(s); }
+  });
+  const bc = {};
+  ids.forEach((id) => (bc[id] = 0));
+  for (const s of ids) {
+    const stack = [], pred = {}, sigma = {}, dist = {};
+    ids.forEach((v) => { pred[v] = []; sigma[v] = 0; dist[v] = -1; });
+    sigma[s] = 1; dist[s] = 0;
+    const q = [s];
+    while (q.length) {
+      const v = q.shift(); stack.push(v);
+      for (const w of adj[v]) {
+        if (dist[w] < 0) { dist[w] = dist[v] + 1; q.push(w); }
+        if (dist[w] === dist[v] + 1) { sigma[w] += sigma[v]; pred[w].push(v); }
+      }
+    }
+    const delta = {};
+    ids.forEach((v) => (delta[v] = 0));
+    while (stack.length) {
+      const w = stack.pop();
+      for (const v of pred[w]) delta[v] += (sigma[v] / sigma[w]) * (1 + delta[w]);
+      if (w !== s) bc[w] += delta[w];
+    }
+  }
+  // 무방향이라 2로 나눔 + 정규화
+  let max = 1;
+  ids.forEach((id) => { bc[id] /= 2; if (bc[id] > max) max = bc[id]; });
+  cy.batch(() => nodes.forEach((n) => n.data("betw", Math.round((bc[n.id()] / max) * 100))));
+  state.betweennessVersion = state.lastVersion;
 }
 
 // 라벨 전파 커뮤니티 탐지 (무방향, 결정론적 타이브레이크)
@@ -342,18 +417,30 @@ function applyCommunityMode(on) {
 function applyMutualMode(on) {
   state.mutualMode = on;
   $("#t-mutual").classList.toggle("active", on);
-  if (on) {
-    cy.batch(() => {
-      cy.edges().forEach((e) => e.toggleClass("hidden-el", !e.hasClass("mutual")));
-      cy.nodes().forEach((n) => {
-        const keep = n.data("seed") === 1 || n.connectedEdges(".mutual").length > 0;
-        n.toggleClass("hidden-el", !keep);
-      });
-    });
-  } else {
-    cy.elements().removeClass("hidden-el");
-  }
+  applyFilters();
   if (cy.nodes(":visible").length) cy.animate({ fit: { padding: 60 }, duration: 350 });
+}
+
+function applyEdgeType(type, on) {
+  if (type === "follow") state.showFollow = on; else state.showMention = on;
+  $(type === "follow" ? "#t-follow" : "#t-mention").classList.toggle("active", on);
+  applyFilters();
+}
+
+// 엣지 타입(팔로우/멘션) + 상호 필터를 통합 적용
+function applyFilters() {
+  cy.batch(() => {
+    cy.edges().forEach((e) => {
+      const t = e.data("type") || "follow";
+      let vis = (t === "follow" && state.showFollow) || (t === "mention" && state.showMention);
+      if (vis && state.mutualMode) vis = e.hasClass("mutual");
+      e.toggleClass("hidden-el", !vis);
+    });
+    cy.nodes().forEach((n) => {
+      const vis = n.data("seed") === 1 || n.connectedEdges().some((e) => !e.hasClass("hidden-el"));
+      n.toggleClass("hidden-el", !vis);
+    });
+  });
 }
 
 function updateLegendCommunities() {
@@ -392,6 +479,16 @@ function clearHighlight() { cy.elements().removeClass("faded hl"); }
 // ----- 인스펙터 --------------------------------------------------------------
 const fmt = (n) => (n ?? 0).toLocaleString("en-US");
 
+function accountAge(created) {
+  if (!created) return "—";
+  const d = new Date(created);
+  if (isNaN(d.getTime())) return "—";
+  const days = Math.floor((Date.now() - d.getTime()) / 86400000);
+  if (days < 60) return days + "일";
+  if (days < 730) return Math.floor(days / 30) + "개월";
+  return (days / 365).toFixed(1) + "년";
+}
+
 function openInspector(n) {
   $("#inspector").hidden = false;
   $("#insp-name").textContent = n.name || n.username;
@@ -399,14 +496,20 @@ function openInspector(n) {
   handle.textContent = "@" + (n.username || "");
   handle.href = n.url || "#";
   $("#insp-bio").textContent = n.description || "";
-  $("#insp-followers").textContent = fmt(n.followers);
-  $("#insp-following").textContent = fmt(n.following);
+  $("#insp-followers").textContent = n.partial ? "—" : fmt(n.followers);
+  $("#insp-following").textContent = n.partial ? "—" : fmt(n.following);
   const node = cy.getElementById(n.id);
   $("#insp-degree").textContent = fmt(node.data("degree"));
+  $("#insp-mout").textContent = fmt(node.data("mout"));
+  $("#insp-min").textContent = fmt(node.data("min"));
+  $("#insp-age").textContent = accountAge(n.created);
   const meta = [];
+  if (n.partial) meta.push("⚠ 정보 부족(멘션 참조)");
   if (n.location) meta.push("📍 " + n.location);
-  meta.push("트윗 " + fmt(n.tweets));
+  if (n.created) meta.push("가입 " + n.created.slice(0, 7));
+  if (!n.partial) meta.push("트윗 " + fmt(n.tweets));
   meta.push("깊이 " + (node.data("depth") ?? 0));
+  meta.push("매개 " + (node.data("betw") ?? 0));
   if (n.verified) meta.push("✔ 인증/Blue");
   $("#insp-meta").textContent = meta.join("  ·  ");
   const avatar = $("#insp-avatar");
@@ -471,12 +574,17 @@ async function startCrawl() {
     flashInput("시드 계정을 한 명 이상 추가하세요");
     return;
   }
+  if (state.sources.length === 0) {
+    flashInput("수집 소스를 1개 이상 선택하세요");
+    return;
+  }
   const body = {
     seeds: state.seeds,
     depth: state.depth,
-    direction: state.direction,
-    per_node_limit: clampInt($("#per-node").value, 1, 200, 50),
-    max_nodes: clampInt($("#max-nodes").value, 1, 5000, 600),
+    sources: state.sources,
+    per_node_limit: numField("per-node", 1, 200, 50),
+    tweets_limit: numField("tweets-limit", 1, 100, 20),
+    max_nodes: numField("max-nodes", 1, 5000, 600),
   };
   // 새 분석 시작 — 그래프 초기화
   cy.elements().remove();
@@ -521,6 +629,8 @@ async function pollStatus() {
     if (["done", "stopped", "error"].includes(s.status)) {
       clearInterval(state.poll); state.poll = null;
       toggleRunningUI(false);
+      computeBetweenness();
+      if (state.view === "list") renderList();
       runLayout(true);
       setTimeout(() => cy.animate({ fit: { padding: 60 }, duration: 500 }), 700);
     }
@@ -543,10 +653,13 @@ async function expandNode(uid) {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
         job_id: state.jobId, user_id: uid,
-        direction: state.direction, per_node_limit: clampInt($("#per-node").value, 1, 200, 50),
+        sources: state.sources,
+        per_node_limit: numField("per-node", 1, 200, 50),
+        tweets_limit: numField("tweets-limit", 1, 100, 20),
       }),
     })).json();
-    syncGraph(data); updateMetrics(); recomputeAnalytics(); runLayout(true);
+    syncGraph(data); updateMetrics(); recomputeAnalytics(); computeBetweenness(); runLayout(true);
+    if (state.view === "list") renderList();
   } catch (e) { /* noop */ }
   btn.disabled = false; btn.textContent = "이 노드 확장";
 }
@@ -603,12 +716,11 @@ document.querySelectorAll(".step-btn").forEach((b) =>
     $("#depth-val").textContent = state.depth;
   })
 );
-$("#direction").addEventListener("click", (e) => {
+$("#sources").addEventListener("click", (e) => {
   const btn = e.target.closest("button");
   if (!btn) return;
-  $("#direction").querySelectorAll("button").forEach((b) => b.classList.remove("active"));
-  btn.classList.add("active");
-  state.direction = btn.dataset.val;
+  btn.classList.toggle("active");
+  state.sources = Array.from($("#sources").querySelectorAll("button.active")).map((b) => b.dataset.val);
 });
 
 // ----- 유틸 ------------------------------------------------------------------
@@ -616,6 +728,11 @@ function clampInt(v, lo, hi, def) {
   const n = parseInt(v, 10);
   if (isNaN(n)) return def;
   return Math.max(lo, Math.min(hi, n));
+}
+// 요소가 없어도(캐시 불일치 등) 안전하게 숫자 입력값 읽기
+function numField(id, lo, hi, def) {
+  const el = document.getElementById(id);
+  return clampInt(el ? el.value : def, lo, hi, def);
 }
 
 // ----- 버튼 / 툴바 -----------------------------------------------------------
@@ -637,6 +754,16 @@ $("#t-json").addEventListener("click", () => {
   const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
   downloadURL(URL.createObjectURL(blob), "social-atlas.json");
 });
+$("#t-csv").addEventListener("click", () => {
+  const esc = (v) => { const s = String(v ?? ""); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  const handle = (id) => { const n = cy.getElementById(id); return n.empty() ? id : (n.data("raw") && n.data("raw").username) || id; };
+  let csv = "Source,Target,SourceHandle,TargetHandle,Type,Weight\n";
+  cy.edges().forEach((e) => {
+    csv += [e.data("source"), e.data("target"), handle(e.data("source")), handle(e.data("target")), e.data("type"), e.data("weight")].map(esc).join(",") + "\n";
+  });
+  const blob = new Blob(["﻿" + csv], { type: "text/csv;charset=utf-8" });
+  downloadURL(URL.createObjectURL(blob), "social-atlas-edges.csv");
+});
 
 // ----- 뷰 전환 & 분석 토글 ---------------------------------------------------
 function switchView(name) {
@@ -649,6 +776,7 @@ function switchView(name) {
   $("#legend").style.display = isList ? "none" : "";
   if (isList) {
     recomputeAnalytics();
+    if (state.betweennessVersion !== state.lastVersion) computeBetweenness();
     renderList();
   } else {
     if (name !== "map") state.firstLayout = true;
@@ -662,6 +790,8 @@ $("#view-switch").addEventListener("click", (e) => {
 });
 $("#t-community").addEventListener("click", () => applyCommunityMode(!state.communityMode));
 $("#t-mutual").addEventListener("click", () => applyMutualMode(!state.mutualMode));
+$("#t-follow").addEventListener("click", () => applyEdgeType("follow", !state.showFollow));
+$("#t-mention").addEventListener("click", () => applyEdgeType("mention", !state.showMention));
 
 // ----- 리스트 뷰 렌더링 ------------------------------------------------------
 function listRows() {
@@ -673,10 +803,11 @@ function listRows() {
       name: r.name || r.username || n.id(),
       avatar: r.avatar || "",
       seed: n.data("seed") === 1,
+      partial: n.data("partial") === 1,
       followers: r.followers || 0,
       degree: n.data("degree") || 0,
-      indeg: n.data("indeg") || 0,
-      outdeg: n.data("outdeg") || 0,
+      mention: n.data("mention") || 0,
+      betw: n.data("betw") || 0,
       mutual: n.data("mutual") || 0,
       community: n.data("community") ?? 0,
       commColor: n.data("commColor") || C.ink,
@@ -692,13 +823,17 @@ function renderInsights(rows) {
   const topPair = pairs.length
     ? { v: `그룹${pairs[0].a + 1} ↔ 그룹${pairs[0].b + 1}`, sub: `${fmt(pairs[0].count)} 연결` }
     : { v: "—", sub: "그룹 1개" };
+  const topMention = rows.slice().sort((x, y) => y.mention - x.mention)[0];
+  const topBridge = rows.slice().sort((x, y) => y.betw - x.betw)[0];
   const cards = [
     { v: fmt(rows.length), l: "노드", sub: "분석된 계정 수" },
-    { v: fmt(cy.edges().length), l: "연결", sub: "팔로우 관계 수" },
+    { v: fmt(cy.edges().length), l: "연결", sub: "관계(팔로우+멘션) 수" },
     { v: fmt(a.communities), l: "커뮤니티", sub: "탐지된 그룹 수", accent: true },
     { v: fmt(a.crossTotal || 0), l: "커뮤니티 간 연결", sub: "그룹을 잇는 관계", accent: true },
-    { v: fmt(a.mutualPairs), l: "맞팔 쌍", sub: "상호 팔로우" },
+    { v: fmt(a.mutualPairs), l: "상호 관계 쌍", sub: "맞팔/맞멘션" },
     { v: topPair.v, l: "최다 연결 그룹쌍", sub: topPair.sub, sm: true },
+    { v: "@" + topMention.username, l: "최다 상호작용", sub: `멘션 ${fmt(topMention.mention)}`, sm: true },
+    { v: "@" + topBridge.username, l: "최다 브릿지", sub: `매개 ${topBridge.betw}`, sm: true },
   ];
   box.innerHTML = cards.map((c) =>
     `<div class="insight">
@@ -773,14 +908,14 @@ function renderList() {
        <td><div class="r-acct">
          <span class="r-avatar" style="${r.avatar ? `background-image:url('${escapeHtml(r.avatar)}')` : ""}"></span>
          <span style="min-width:0">
-           <div class="r-name">${escapeHtml(r.name)}${r.seed ? '<span class="r-seed">시드</span>' : ""}</div>
+           <div class="r-name">${escapeHtml(r.name)}${r.seed ? '<span class="r-seed">시드</span>' : ""}${r.partial ? '<span class="r-part" title="멘션 참조만 — 정보 부족">부분</span>' : ""}</div>
            <div class="r-handle">@${escapeHtml(r.username)}</div>
          </span>
        </div></td>
-       <td class="num">${fmt(r.followers)}</td>
+       <td class="num">${r.partial ? "—" : fmt(r.followers)}</td>
        <td class="num">${fmt(r.degree)}</td>
-       <td class="num">${fmt(r.indeg)}</td>
-       <td class="num">${fmt(r.outdeg)}</td>
+       <td class="num">${fmt(r.mention)}</td>
+       <td class="num">${r.betw}</td>
        <td class="num">${fmt(r.mutual)}</td>
        <td><span class="r-comm"><span class="lc-dot" style="background:${r.commColor}"></span>${r.community + 1}</span></td>
      </tr>`

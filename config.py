@@ -33,6 +33,7 @@ CACHE_DB = _path("CACHE_DB", "data/cache.db")
 # --- 크롤 기본값 / 안전장치 ----------------------------------------------------
 DEFAULT_DEPTH = int(os.getenv("DEFAULT_DEPTH", "1"))
 DEFAULT_PER_NODE_LIMIT = int(os.getenv("DEFAULT_PER_NODE_LIMIT", "50"))
+DEFAULT_TWEETS_LIMIT = int(os.getenv("DEFAULT_TWEETS_LIMIT", "20"))
 MAX_NODES = int(os.getenv("MAX_NODES", "600"))
 REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "1.0"))
 
@@ -40,6 +41,7 @@ REQUEST_DELAY = float(os.getenv("REQUEST_DELAY", "1.0"))
 HARD_MAX_DEPTH = 4
 HARD_MAX_PER_NODE = 200
 HARD_MAX_NODES = 5000
+HARD_MAX_TWEETS = 100  # 멘션 추출 시 노드당 스캔할 트윗/검색 결과 상한
 
 
 def login_account_label() -> str:
