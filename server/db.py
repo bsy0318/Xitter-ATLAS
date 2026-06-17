@@ -101,6 +101,15 @@ class GraphStore:
             ).fetchone()
         return bool(row) and row["limit_n"] >= limit_n
 
+    def get_fetched_limit(self, user_id: str, source_type: str) -> Optional[int]:
+        """이전에 이 (user, source) 를 몇 개까지 가져왔는지 (없으면 None)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT limit_n FROM fetched WHERE user_id=? AND source_type=?",
+                (user_id, source_type),
+            ).fetchone()
+        return int(row["limit_n"]) if row else None
+
     def get_user(self, user_id: str) -> Optional[dict]:
         with self._lock:
             row = self._conn.execute("SELECT data FROM users WHERE id=?", (user_id,)).fetchone()

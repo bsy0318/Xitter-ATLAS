@@ -16,6 +16,7 @@ from typing import Optional
 from twscrape import API, gather
 
 import config
+from .auth import ensure_account_added, has_active_account
 from .db import GraphStore, SOURCE_SPEC
 from .schemas import CrawlRequest, ExpandRequest
 
@@ -162,27 +163,43 @@ class Crawler:
         self.store.upsert_user(node)
         return node
 
-    async def collect_source(self, uid: str, node: dict, source_type: str, req, job: Job) -> list[tuple[dict, int]]:
-        """소스별 이웃 목록 [(노드, 가중치)] 반환 (캐시 우선)."""
+    async def collect_source(self, uid: str, node: dict, source_type: str, req, job: Job,
+                             deepen: bool = False) -> list[tuple[dict, int]]:
+        """소스별 이웃 목록 [(노드, 가중치)] 반환.
+
+        deepen=True (노드 확장 재호출) 이면 캐시를 건너뛰고 이전 스캔 깊이 + 요청량 만큼
+        '더 깊이' 가져옵니다(이어서 더 보기). twscrape 는 커서 저장이 없어 최신부터 다시
+        스캔하지만, 그래프는 id 로 중복 제거되고 더 깊은 범위의 신규 항목이 추가됩니다.
+        """
         rel, direction = SOURCE_SPEC[source_type]
         is_follow = source_type in ("followers", "following")
-        limit = req.per_node_limit if is_follow else req.tweets_limit
+        base_limit = req.per_node_limit if is_follow else req.tweets_limit
+        limit = base_limit
 
-        if self.store.is_fetched(uid, source_type, limit):
+        DEEPEN_CAP = 2000
+        if deepen:
+            prior = self.store.get_fetched_limit(uid, source_type) or 0
+            if prior >= DEEPEN_CAP:
+                cached = self.store.get_cached_rel(uid, source_type)
+                job.log_msg(f"최대 스캔 깊이({DEEPEN_CAP}) 도달: {node.get('username') or uid} · {source_type}")
+                return [(c, int(c.pop("_weight", 1))) for c in cached]
+            limit = min(prior + base_limit, DEEPEN_CAP)  # 이전 깊이 이후로 더 보기
+        elif self.store.is_fetched(uid, source_type, limit):
             cached = self.store.get_cached_rel(uid, source_type)
             if cached:
                 job.log_msg(f"캐시: {node.get('username') or uid} · {source_type} {len(cached)}건")
                 return [(c, int(c.pop("_weight", 1))) for c in cached]
 
-        result: list[tuple[dict, int]] = []
-        try:
+        label = f"{node.get('username') or uid} · {source_type} (≤{limit})"
+
+        async def do_fetch() -> list[tuple[dict, int]]:
             if source_type == "followers":
                 users = await gather(self.api.followers(int(uid), limit=limit))
-                result = [(normalize_user(u), 1) for u in users]
-            elif source_type == "following":
+                return [(normalize_user(u), 1) for u in users]
+            if source_type == "following":
                 users = await gather(self.api.following(int(uid), limit=limit))
-                result = [(normalize_user(u), 1) for u in users]
-            elif source_type == "mentions_out":
+                return [(normalize_user(u), 1) for u in users]
+            if source_type == "mentions_out":
                 tweets = await gather(self.api.user_tweets_and_replies(int(uid), limit=limit))
                 counter, refs = {}, {}
                 for t in tweets:
@@ -192,8 +209,8 @@ class Crawler:
                             continue
                         counter[ref["id"]] = counter.get(ref["id"], 0) + 1
                         refs[ref["id"]] = ref
-                result = [(refs[i], counter[i]) for i in counter]
-            elif source_type == "mentions_in":
+                return [(refs[i], counter[i]) for i in counter]
+            if source_type == "mentions_in":
                 username = node.get("username")
                 if not username:
                     return []
@@ -208,9 +225,14 @@ class Crawler:
                         continue
                     counter[a["id"]] = counter.get(a["id"], 0) + 1
                     users[a["id"]] = a
-                result = [(users[i], counter[i]) for i in counter]
-        except Exception as e:  # noqa: BLE001
-            job.log_msg(f"오류: {node.get('username') or uid} · {source_type} — {e}")
+                return [(users[i], counter[i]) for i in counter]
+            return []
+
+        # 레이트리밋/오류/계정 비활성 시 재시도
+        #  ※ twscrape 는 레이트리밋(계정 잠금)은 리셋까지 내부적으로 대기·재시도하므로,
+        #     여기서는 예외·계정 비활성(밴/세션만료)·빈 결과(계정 죽음)를 재시도로 보강.
+        result = await self._fetch_retry(do_fetch, label, job)
+        if job.cancelled or result is None:
             return []
 
         # 캐시 저장
@@ -221,10 +243,11 @@ class Crawler:
             else:
                 self.store.add_rel(uid, nb["id"], rel, w)
         self.store.mark_fetched(uid, source_type, limit)
-        job.log_msg(f"수집: {node.get('username') or uid} · {source_type} {len(result)}건")
+        job.log_msg(f"수집: {label} {len(result)}건")
         return result
 
-    async def _expand_node(self, uid: str, depth: int, req, job: Job, enqueued, queue) -> None:
+    async def _expand_node(self, uid: str, depth: int, req, job: Job, enqueued, queue,
+                           deepen: bool = False) -> None:
         node = job.nodes.get(uid)
         if not node:
             return
@@ -233,7 +256,7 @@ class Crawler:
             if job.cancelled:
                 break
             rel, direction = SOURCE_SPEC[source_type]
-            neighbors = await self.collect_source(uid, node, source_type, req, job)
+            neighbors = await self.collect_source(uid, node, source_type, req, job, deepen=deepen)
             for nb, w in neighbors:
                 child = job.add_node(nb, depth + 1)
                 if direction == "in":
@@ -299,6 +322,9 @@ class Crawler:
 
     async def expand(self, job: Job, req: ExpandRequest) -> None:
         try:
+            # 이전 중단 흔적 제거 (크롤이 돌고 있지 않을 때만)
+            if job.status != "running":
+                job.cancelled = False
             await self._ensure_account()
             base = job.nodes.get(req.user_id)
             base_depth = base["depth"] if base else 0
@@ -308,20 +334,68 @@ class Crawler:
                 per_node_limit=req.per_node_limit, tweets_limit=req.tweets_limit,
                 max_nodes=10 ** 9,
             )
-            await self._expand_node(req.user_id, base_depth, one, job, set(), None)
+            # deepen=True: 이미 확장한 노드를 다시 확장하면 이전 깊이 이후로 더 가져옴
+            await self._expand_node(req.user_id, base_depth, one, job, set(), None, deepen=True)
             job.log_msg(f"노드 확장 완료: {req.user_id}")
         except Exception as e:  # noqa: BLE001
             job.log_msg(f"확장 오류: {e}")
 
     async def _ensure_account(self) -> None:
-        try:
-            accounts = await self.api.pool.accounts_info()
-        except Exception:  # noqa: BLE001
-            accounts = []
-        if not any(a.get("active") for a in accounts):
+        if not await has_active_account(self.api):
+            await self._reactivate(None)
+        if not await has_active_account(self.api):
             raise RuntimeError(
                 "활성화된 X 계정이 없습니다. 먼저 'python setup_account.py' 를 실행하세요."
             )
+
+    async def _reactivate(self, job: Optional[Job]) -> None:
+        """비활성 계정 재활성화 시도 (쿠키 재등록 등)."""
+        try:
+            await ensure_account_added(self.api)
+            if job:
+                job.log_msg("계정 재활성화 시도")
+        except Exception as e:  # noqa: BLE001
+            if job:
+                job.log_msg(f"계정 재활성화 실패: {e}")
+
+    async def _sleep_cancellable(self, seconds: float, job: Job) -> None:
+        slept = 0.0
+        while slept < seconds and not job.cancelled:
+            step = min(1.0, seconds - slept)
+            await asyncio.sleep(step)
+            slept += step
+
+    async def _fetch_retry(self, do_fetch, label: str, job: Job):
+        """레이트리밋/오류/계정 비활성 시 재시도. RETRY_MAX=0 이면 무한(중단 시까지)."""
+        attempt = 0
+        while not job.cancelled:
+            # 활성 계정 보장 (없으면 재활성화 시도)
+            if not await has_active_account(self.api):
+                await self._reactivate(job)
+                if not await has_active_account(self.api):
+                    attempt += 1
+                    if config.RETRY_MAX and attempt >= config.RETRY_MAX:
+                        job.log_msg(f"활성 계정 없음(포기): {label}")
+                        return None
+                    delay = min(config.RETRY_DELAY * (2 ** (attempt - 1)), 60)
+                    job.log_msg(f"활성 계정 없음 · {int(delay)}초 후 재시도 {attempt}")
+                    await self._sleep_cancellable(delay, job)
+                    continue
+            try:
+                result = await do_fetch()
+                # 계정이 도중에 죽어 빈 결과가 난 경우 → 실패로 보고 재시도
+                if not result and not await has_active_account(self.api):
+                    raise RuntimeError("계정 비활성화로 빈 결과")
+                return result
+            except Exception as e:  # noqa: BLE001
+                attempt += 1
+                if config.RETRY_MAX and attempt >= config.RETRY_MAX:
+                    job.log_msg(f"재시도 한도 초과(포기): {label} — {e}")
+                    return None
+                delay = min(config.RETRY_DELAY * (2 ** (attempt - 1)), 60)
+                job.log_msg(f"재시도 {attempt} · {int(delay)}초 후: {label} — {e}")
+                await self._sleep_cancellable(delay, job)
+        return None
 
 
 class JobManager:
@@ -345,8 +419,9 @@ class JobManager:
         return self.jobs.get(job_id)
 
     def stop(self, job_id: str) -> bool:
+        # 크롤뿐 아니라 진행 중인 '노드 확장'도 중단할 수 있도록 상태 무관하게 취소 플래그 설정
         job = self.jobs.get(job_id)
-        if job and job.status == "running":
+        if job:
             job.cancelled = True
             return True
         return False

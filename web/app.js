@@ -583,7 +583,7 @@ async function startCrawl() {
     depth: state.depth,
     sources: state.sources,
     per_node_limit: numField("per-node", 1, 200, 50),
-    tweets_limit: numField("tweets-limit", 1, 100, 20),
+    tweets_limit: numField("tweets-limit", 1, 300, 20),
     max_nodes: numField("max-nodes", 1, 5000, 600),
   };
   // 새 분석 시작 — 그래프 초기화
@@ -648,6 +648,7 @@ async function stopCrawl() {
 async function expandNode(uid) {
   const btn = $("#insp-expand");
   btn.disabled = true; btn.textContent = "확장 중…";
+  $("#btn-stop").disabled = false;  // 확장(재시도 포함) 중에도 중단 가능
   try {
     const data = await (await fetch("/api/expand", {
       method: "POST", headers: { "Content-Type": "application/json" },
@@ -655,13 +656,15 @@ async function expandNode(uid) {
         job_id: state.jobId, user_id: uid,
         sources: state.sources,
         per_node_limit: numField("per-node", 1, 200, 50),
-        tweets_limit: numField("tweets-limit", 1, 100, 20),
+        tweets_limit: numField("tweets-limit", 1, 300, 20),
       }),
     })).json();
     syncGraph(data); updateMetrics(); recomputeAnalytics(); computeBetweenness(); runLayout(true);
     if (state.view === "list") renderList();
-  } catch (e) { /* noop */ }
-  btn.disabled = false; btn.textContent = "이 노드 확장";
+  } catch (e) { /* noop */ } finally {
+    btn.disabled = false; btn.textContent = "이 노드 확장";
+    if (!state.poll) $("#btn-stop").disabled = true;  // 크롤 폴링 중이 아니면 중단 비활성으로 복귀
+  }
 }
 
 function toggleRunningUI(running) {
